@@ -37,6 +37,22 @@ STATE_FILE = CONFIG_DIR / "watch_state.json"
 STOP_FILE = CONFIG_DIR / "watcher.stop"
 LOG_FILE = CONFIG_DIR / "watcher.log"
 MAIN = Path(__file__).resolve().parent.parent / "main.py"
+FROZEN = getattr(sys, "frozen", False)                 # running as the packaged RbxHelper.exe
+
+
+def self_command(*args: str, windowless: bool = False) -> list[str]:
+    """How to start this app again with extra arguments: the exe itself when packaged,
+    otherwise python (or pythonw for windowless runs) + main.py."""
+    if FROZEN:
+        return [sys.executable, *args]
+    exe = Path(sys.executable)
+    if windowless and exe.with_name("pythonw.exe").exists():
+        exe = exe.with_name("pythonw.exe")
+    return [str(exe), str(MAIN), *args]
+
+
+def app_dir() -> str:
+    return str(Path(sys.executable).parent if FROZEN else MAIN.parent)
 NOISE = ("Animation", "Arm", "Leg", "Torso", "Head")   # body parts / animations aren't outfit changes
 MAX_PER_KIND = 3                                       # cap messages of one kind per player per poll
 
@@ -117,14 +133,8 @@ _RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 _RUN_VALUE = "RbxHelperWatch"
 
 
-def _pythonw() -> str:
-    exe = Path(sys.executable)
-    w = exe.with_name("pythonw.exe")             # no console window
-    return str(w if w.exists() else exe)
-
-
 def autostart_command() -> str:
-    return f'"{_pythonw()}" "{MAIN}" --watcher'
+    return subprocess.list2cmdline(self_command("--watcher", windowless=True))
 
 
 def set_autostart(on: bool) -> None:
@@ -156,7 +166,7 @@ def start_background() -> None:
     flags = 0
     for f in ("DETACHED_PROCESS", "CREATE_NEW_PROCESS_GROUP", "CREATE_NO_WINDOW"):
         flags |= getattr(subprocess, f, 0)
-    subprocess.Popen([_pythonw(), str(MAIN), "--watcher"], creationflags=flags, cwd=str(MAIN.parent),
+    subprocess.Popen(self_command("--watcher", windowless=True), creationflags=flags, cwd=app_dir(),
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      close_fds=True)
 

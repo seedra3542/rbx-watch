@@ -155,10 +155,10 @@ def pid_alive(pid: int) -> bool:
 
 def launch_dashboard() -> None:
     """Open the dashboard in its own console window, tied to this console's lifetime."""
-    main = Path(__file__).resolve().parent.parent / "main.py"
+    from .watcher import app_dir, self_command
     flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
-    subprocess.Popen([sys.executable, str(main), "--dashboard", "--owner", str(os.getpid())],
-                     creationflags=flags, cwd=str(main.parent))
+    subprocess.Popen(self_command("--dashboard", "--owner", str(os.getpid())),
+                     creationflags=flags, cwd=app_dir())
 
 
 def rename(uid: int, name: str) -> None:

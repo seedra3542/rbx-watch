@@ -1,0 +1,44 @@
+name: Release
+
+# Push a tag like v1.2.0 to build RbxHelper.exe on Windows and publish it as a GitHub release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Build RbxHelper.exe
+        shell: cmd
+        run: build.bat
+
+      - name: Smoke test (imports load in the packaged exe)
+        shell: pwsh
+        run: |
+          $env:USERPROFILE = "$env:RUNNER_TEMP\home"; New-Item -ItemType Directory -Force $env:USERPROFILE | Out-Null
+          $p = Start-Process dist\RbxHelper.exe -ArgumentList '--watcher' -PassThru -Wait -WindowStyle Hidden
+          if ($p.ExitCode -ne 0) { throw "exe exited with $($p.ExitCode)" }
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/RbxHelper.exe
+          generate_release_notes: true
+          body: |
+            **Download `RbxHelper.exe` below and double-click it.** No Python install needed.
+
+            - Your cookie, settings, watchlist and history are stored in `%USERPROFILE%\.rbxhelper`, not next to the exe.
+            - Windows SmartScreen may warn because the exe isn't code-signed: click **More info → Run anyway**.
+            - If you use *always active*, keep the exe in one place: the login entry points at where it was when you turned the setting on. If you move it, just open it once and it repairs itself.
