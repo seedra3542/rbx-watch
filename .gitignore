@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local data and secrets (the app keeps its own under ~/.rbxhelper, never here)
+.env
+*.log
+exports/
+.rbxhelper/
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
