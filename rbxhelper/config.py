@@ -32,6 +32,10 @@ class Config:
         self.notify: dict = dict(DEFAULT_NOTIFY)
         self.poll: int = 15                    # watch polling interval (seconds) — every check runs each poll
         self.always_active: bool = False       # run the watcher in the background from Windows login
+        self.watch_depth: str = "light"        # light = presence only (1 batched request/poll); full = every deep check
+        self.evil: bool = False                # red/grey evil mode + upgraded command variants
+        self.quiet_hours: str = ""             # "HH:MM-HH:MM": no desktop toasts in that window ("" = off)
+        self.sound: str = "beep"               # multi-watch alert: beep | off | path to a .wav
         self._load()
 
     def _load(self):
@@ -57,6 +61,10 @@ class Config:
                 self.notify = {**DEFAULT_NOTIFY, **d.get("notify", {})}
                 self.poll = int(d.get("poll", 15))
                 self.always_active = bool(d.get("always_active", False))
+                self.watch_depth = d.get("watch_depth") if d.get("watch_depth") in ("light", "full") else "light"
+                self.evil = bool(d.get("evil", False))
+                self.quiet_hours = d.get("quiet_hours") if isinstance(d.get("quiet_hours"), str) else ""
+                self.sound = d.get("sound") if isinstance(d.get("sound"), str) and d.get("sound") else "beep"
                 if legacy_plain and secure.AVAILABLE:
                     self.save()                    # migrate: replace the plain-text cookie with the encrypted one
             except Exception:
@@ -87,7 +95,9 @@ class Config:
             {**self._cookie_fields(), "recent_users": self.recent_users[-50:],
              "autofill": self.autofill, "friend_cache": self.friend_cache,
              "trading": self.trading, "disabled": self.disabled, "notify": self.notify,
-             "poll": self.poll, "always_active": self.always_active}), "utf-8")
+             "poll": self.poll, "always_active": self.always_active,
+             "watch_depth": self.watch_depth, "evil": self.evil, "quiet_hours": self.quiet_hours,
+             "sound": self.sound}), "utf-8")
         os.replace(tmp, CONFIG_FILE)               # atomic, so the dashboard never reads a half-written file
 
     def remember_user(self, name: str):

@@ -1,22 +1,30 @@
 """HTTP clients for Roblox and Rolimons public APIs (with caching + retry)."""
 from __future__ import annotations
 
+import re
 import time
 from typing import Any
 
 import requests
 
 from .config import Config
+from .privacy import is_hidden_status
 
 UA = "RbxHelper/1.0 (local terminal tool)"
 
 
 class ApiError(Exception):
-    pass
+    def __init__(self, message: str = "", status: int | None = None):
+        super().__init__(message)
+        self.status = status          # HTTP status when the error came from a response, else None
 
 
 class AuthRequired(ApiError):
     pass
+
+
+class NotVisible(ApiError):
+    """The data exists but its owner's privacy settings keep it from this account. Never worked around."""
 
 
 class RateLimited(ApiError):
@@ -32,24 +40,55 @@ class Http:
         self.s.headers["User-Agent"] = UA
         self._cache: dict[tuple, tuple[float, Any]] = {}
         self._csrf: str | None = None
+        self.fresh = False            # --fresh: skip cached responses (new responses still refresh the cache)
+        self._last_send = 0.0         # evil-mode pacing: monotonic-ish ts of the last outbound request
+
+    def _evilsafe_headers(self, headers: dict) -> None:
+        """While evil mode is on, requests look like a real tab: browser-ish extras merged in."""
+        if not getattr(self.cfg, "evil", False):
+            return
+        from . import hardening
+        headers.update(hardening.hardened_headers())
+
+    def _pace(self) -> None:
+        """Evil-mode throttle: never let two requests leave less than MIN_GAP_S apart, no
+        matter which thread fired them. Normal mode is unchanged (gap 0)."""
+        if not getattr(self.cfg, "evil", False):
+            return
+        from . import hardening
+        gap = hardening.pace_request(self._last_send)
+        if gap > 0:
+            time.sleep(gap)
+        self._last_send = time.time()
 
     def _is_roblox(self, url: str) -> bool:
         host = url.split("/")[2]
         return host == "roblox.com" or host.endswith(".roblox.com")
 
+    @staticmethod
+    def _hdr(value: str) -> str:
+        """Strip characters http.client rejects in header values (control chars, edge ws).
+        Dirty cookies/tokens would otherwise kill every poll with 'Invalid header value'."""
+        return re.sub(r"[^\x21-\x7e]", "", str(value)).strip()
+
     def request(self, method: str, url: str, *, ttl: float = 0, auth: bool = False,
                 params: dict | None = None, json: Any = None, wait_on_429: bool = True) -> Any:
         key = (method, url, tuple(sorted((params or {}).items())), repr(json))
-        if ttl and key in self._cache and time.time() - self._cache[key][0] < ttl:
+        if ttl and not self.fresh and key in self._cache and time.time() - self._cache[key][0] < ttl:
             return self._cache[key][1]
 
         headers: dict[str, str] = {}
         cookies = None
         # The cookie is only ever attached to *.roblox.com requests.
         if auth and self.cfg.cookie and self._is_roblox(url):
-            cookies = {".ROBLOSECURITY": self.cfg.cookie}
+            cookies = {".ROBLOSECURITY": self._hdr(self.cfg.cookie)}
             if method != "GET" and self._csrf:
-                headers["x-csrf-token"] = self._csrf
+                headers["x-csrf-token"] = self._hdr(self._csrf)
+        if method != "GET" and (json is not None or method == "POST"):
+            headers.setdefault("Content-Type", "application/json")
+        headers = {k: self._hdr(v) for k, v in headers.items()}   # belt+braces: every custom header
+        self._evilsafe_headers(headers)
+        self._pace()
 
         for attempt in range(4):
             try:
@@ -72,13 +111,13 @@ class Http:
         if r.status_code == 401 or (r.status_code == 403 and auth and not self.cfg.cookie):
             raise AuthRequired("this endpoint needs a logged-in cookie — run: cookie")
         if r.status_code == 404:
-            raise ApiError("not found")
+            raise ApiError("not found", 404)
         if not r.ok:
             try:
                 msg = r.json()["errors"][0]["message"]
             except Exception:
                 msg = r.text[:120]
-            raise ApiError(f"HTTP {r.status_code}: {msg}")
+            raise ApiError(f"HTTP {r.status_code}: {msg}", r.status_code)
         data = r.json() if r.content else {}
         if ttl:
             self._cache[key] = (time.time(), data)
@@ -88,11 +127,31 @@ class Http:
     def raw(self, url: str, params: dict | None = None, auth: bool = True) -> tuple[int, str]:
         """Diagnostics only: one GET, returns (status, body text). Never prints the cookie."""
         cookies = {".ROBLOSECURITY": self.cfg.cookie} if (auth and self.cfg.cookie and self._is_roblox(url)) else None
+        h: dict[str, str] = {}
+        self._evilsafe_headers(h)
+        self._pace()
         try:
-            r = self.s.get(url, params=params, cookies=cookies, timeout=15)
+            r = self.s.get(url, params=params, cookies=cookies, headers=h, timeout=15)
             return r.status_code, r.text
         except requests.RequestException as e:
             return 0, f"network error: {e}"
+
+    def raw_post(self, url: str, body: dict, auth: bool = False) -> tuple[int, str]:
+        """Diagnostics only: one POST (plus the CSRF retry), returns (status, body text). Anonymous unless auth=True."""
+        cookies = {".ROBLOSECURITY": self.cfg.cookie} if (auth and self.cfg.cookie and self._is_roblox(url)) else None
+        headers: dict[str, str] = {}
+        self._evilsafe_headers(headers)
+        self._pace()
+        for _ in range(2):
+            try:
+                r = self.s.post(url, json=body, cookies=cookies, headers=headers, timeout=15)
+            except requests.RequestException as e:
+                return 0, f"network error: {e}"
+            if r.status_code == 403 and "x-csrf-token" in r.headers and not headers:
+                headers["x-csrf-token"] = r.headers["x-csrf-token"]
+                continue
+            break
+        return r.status_code, r.text
 
     def auth_ticket(self, place_id: int) -> str:
         """One-time launch ticket for the cookie's account (what the website uses to start the client)."""
@@ -102,6 +161,8 @@ class Http:
         cookies = {".ROBLOSECURITY": self.cfg.cookie}
         headers = {"Referer": f"https://www.roblox.com/games/{place_id}", "Origin": "https://www.roblox.com",
                    "Content-Type": "application/json"}
+        self._evilsafe_headers(headers)
+        self._pace()
         r = None
         for _ in range(2):
             if self._csrf:
@@ -172,45 +233,28 @@ class Roblox:
         except ApiError:
             return []
 
-    def count(self, uid: int, kind: str) -> int:
+    def count(self, uid: int, kind: str) -> int | None:
+        """None when Roblox didn't return the number — never 0, which would read as a real value."""
         try:
             d = self.h.request("GET", f"https://friends.roblox.com/v1/users/{uid}/{kind}/count", ttl=120)
-            return d.get("count", 0)
+            return d.get("count")
         except ApiError:
-            return 0
-
-    def _friends_paged(self, uid: int) -> list[dict]:
-        """Alternate endpoint: cursor-paged /friends/find."""
-        out, cursor = [], ""
-        for _ in range(12):
-            d = self.h.request("GET", f"https://friends.roblox.com/v1/users/{uid}/friends/find",
-                               params={"limit": 50, "cursor": cursor}, auth=True)
-            out.extend({"id": x["id"]} for x in d.get("PageItems", []) if "id" in x)
-            cursor = d.get("NextCursor") or ""
-            if not cursor:
-                break
-        return out
+            return None
 
     def friends(self, uid: int) -> list[dict]:
-        # Roblox requires a logged-in session; try the main endpoint, a sorted variant, then the paged one.
-        base = f"https://friends.roblox.com/v1/users/{uid}/friends"
-        attempts = [lambda: self.h.request("GET", base, ttl=120, auth=True).get("data", []),
-                    lambda: self.h.request("GET", base, ttl=120, auth=True,
-                                           params={"userSort": "StatusAlphabetical"}).get("data", []),
-                    lambda: self._friends_paged(uid)]
-        first_err: ApiError | None = None
-        fr = None
-        for fn in attempts:
-            try:
-                fr = fn()
-                break
-            except AuthRequired:
-                raise
-            except ApiError as e:
-                first_err = first_err or e
-        if fr is None:
-            raise ApiError(f"couldn't read that friend list ({first_err}). "
-                           "Run `debug <user>` to see exactly what Roblox returns.")
+        """The friend list exactly as Roblox shows it to this account (needs a cookie).
+
+        One request. A private list raises NotVisible; no alternate endpoints are tried.
+        """
+        try:
+            fr = self.h.request("GET", f"https://friends.roblox.com/v1/users/{uid}/friends",
+                                ttl=120, auth=True).get("data", [])
+        except AuthRequired:
+            raise
+        except ApiError as e:
+            if is_hidden_status(e.status):
+                raise NotVisible(f"Roblox refused that friend list (HTTP {e.status})", e.status) from e
+            raise
         # Roblox returns id -1 placeholders for friends it won't identify to you; they aren't real accounts.
         self.hidden_friends[uid] = sum(1 for f in fr if f.get("id", 0) <= 0)
         fr = [f for f in fr if f.get("id", 0) > 0]
@@ -256,6 +300,15 @@ class Roblox:
             for p in d.get("userPresences", []):
                 out[p["userId"]] = p
         return out
+
+    def games_info(self, place_ids: list[int]) -> list[dict]:
+        """Real game names/details for a batch of root place ids (games API)."""
+        if not place_ids:
+            return []
+        uniq = list(dict.fromkeys(place_ids))[:100]        # endpoint caps at 100
+        d = self.h.request("POST", "https://games.roblox.com/v1/games/multiget-place-details",
+                           auth=True, json={"placeIds": uniq}) or []
+        return d if isinstance(d, list) else []
 
     # ---- avatar / profile extras --------------------------------------
     def thumbnail(self, uid: int, kind: str = "avatar-headshot", size: str = "150x150") -> bytes | None:

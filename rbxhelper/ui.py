@@ -14,9 +14,9 @@ from rich.table import Table
 from rich.text import Text
 
 from . import pixel
-from .theme import ACCENT
+from . import theme
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 TIPS = [
     "Run `scout <user>` for a quick trade-safety report on anyone.",
@@ -24,11 +24,31 @@ TIPS = [
     "Switch autofill to your friends with `settings autofill friends`.",
     "`server <user>` shows which of their friends are in the same server.",
     "`compare <a> <b>` puts two players side by side.",
-    "`activity <user>` infers what an offline player has been playing.",
+    "`snapshot <user>` saves what's visible about a player and shows what changed since last time.",
     "Type `?` any time to list every command.",
 ]
 PLACEHOLDERS = ['Try "user builderman"', 'Try "scout builderman"', 'Try "item Dominus"',
                 'Try "group Roblox"', 'Try "game 920587237"', 'Try "compare builderman roblox"']
+
+EVIL_TIPS = [
+    "`scout <user> --full` lays out every public section; `--diff` adds what changed since last time.",
+    "`watch <a> <b> <c>` watches several players in one live panel. Filter with `--only game`.",
+    "Tag your watchlist: `watchlist tag <user> rival`, then `watchlist list --tag rival`.",
+    "`watchlist today` sums up what the watcher logged today, per player.",
+    "`settings quiet 23:00-07:00` silences desktop alerts overnight; events still get logged.",
+    "Any spec'd command takes `--json`: `scout builderman --json`.",
+    "`help <command>` shows flags and examples. `evil off` brings the blue back.",
+]
+EVIL_PLACEHOLDERS = ['Try "scout builderman --full"', 'Try "watch builderman roblox"',
+                     'Try "watchlist today"', 'Try "help scout"', 'Try "scout builderman --diff"']
+
+
+def tips() -> list[str]:
+    return EVIL_TIPS if theme.is_evil() else TIPS
+
+
+def placeholders() -> list[str]:
+    return EVIL_PLACEHOLDERS if theme.is_evil() else PLACEHOLDERS
 
 _FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
@@ -62,7 +82,7 @@ def shimmer(msg: str, el: float, speed: float = 16, base: str = "grey58") -> Tex
     pos = (el * speed) % (len(msg) + 10) - 5
     for i, ch in enumerate(msg):
         d = abs(i - pos)
-        out.append(ch, style="bold white" if d < 1.5 else (f"bold {ACCENT}" if d < 4 else base))
+        out.append(ch, style="bold white" if d < 1.5 else (f"bold {theme.ACCENT}" if d < 4 else base))
     return out
 
 
@@ -92,7 +112,7 @@ class Loader:
     def __rich__(self):
         el = time.time() - self.t0
         line1 = Text()
-        line1.append(_FRAMES[int(el * 12) % len(_FRAMES)] + " ", style=f"bold {ACCENT}")
+        line1.append(_FRAMES[int(el * 12) % len(_FRAMES)] + " ", style=f"bold {theme.ACCENT}")
         line1.append_text(shimmer(self.title, el))
         line1.append(f"  {el:.1f}s", style="grey39")
 
@@ -102,10 +122,10 @@ class Loader:
         bar = Text()
         for i in range(self.BAR):
             on = p <= i < p + self.SEG
-            bar.append("━", style=f"bold {ACCENT}" if on else "grey23")
+            bar.append("━", style=f"bold {theme.ACCENT}" if on else "grey23")
         dots = "." * (int(el * 3) % 4)
         line2 = Text("  ⎿ ", style="grey42")
-        line2.append_text(shimmer(self.detail + dots.ljust(3), el + 0.6, speed=12, base=ACCENT))
+        line2.append_text(shimmer(self.detail + dots.ljust(3), el + 0.6, speed=12, base=theme.ACCENT))
         line2.append("  ")
         line2.append_text(bar)
         return Group(line1, line2)
@@ -127,8 +147,11 @@ def header(console, ctx, animate: bool = True) -> None:
     logo = pixel.cat_logo_rows()
     blank = Text(" " * pixel.CAT_WIDTH)
     cookie = "cookie ✓" if ctx.cfg.cookie else "no cookie"
+    title = Text.assemble(("Rbx Helper ", "bold"), (f"v{VERSION}", "grey50"))
+    if theme.is_evil():
+        title.append("  † evil mode", style=f"bold {theme.ACCENT}")
     info = [
-        Text.assemble(("Rbx Helper ", "bold"), (f"v{VERSION}", "grey50")),
+        title,
         Text(f"Roblox · Rolimons · {cookie}", style="grey62"),
         Text(os.getcwd(), style="grey62"),
     ]
@@ -154,7 +177,7 @@ def header(console, ctx, animate: bool = True) -> None:
 
 
 def tip_line(console) -> None:
-    console.print(Text.assemble(("┃ ", ACCENT), ("Tip: ", "bold"), (random.choice(TIPS), "grey62")))
+    console.print(Text.assemble(("┃ ", theme.ACCENT), ("Tip: ", "bold"), (random.choice(tips()), "grey62")))
     console.print()
 
 
@@ -172,7 +195,7 @@ def boot(console, checks: list) -> None:
                 lines.append(Text.assemble(("  ✓ " if ok else "  ! ", "green" if ok else "yellow"),
                                            (label, "white"), (f"  {detail}", "grey50")))
             else:
-                lines.append(Text.assemble((f"  {_FRAMES[int(el * 12) % len(_FRAMES)]} ", ACCENT),
+                lines.append(Text.assemble((f"  {_FRAMES[int(el * 12) % len(_FRAMES)]} ", theme.ACCENT),
                                            (label, "grey62")))
         return Group(*lines)
 

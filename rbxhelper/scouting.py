@@ -17,10 +17,12 @@ from rich.text import Text
 
 from . import notify, watcher, watchlist
 from .api import ApiError
-from .commands import (AUTOFILL_MODES, COMMANDS, Command, Ctx, _place_from, date_of, disabled_reason,
-                       fmt_n, kv_table, need, user_link)
+from .cmdkit import Arg, ParsedArgs
+from .commands import (AUTOFILL_MODES, COMMANDS, Command, Ctx, _place_from, active, date_of, disabled_reason,
+                       fmt_n, hidden_now, invoke, kv_table, need, register, resolve, user_link)
 from .config import CONFIG_DIR, DEFAULT_NOTIFY
-from .theme import ACCENT, panel, table
+from . import theme
+from .theme import panel, table
 from .tools import par
 
 EXPORT_DIR = CONFIG_DIR / "exports"
@@ -167,14 +169,14 @@ def cmd_history(ctx: Ctx, args):
                           f"players on your watchlist while it runs —[/] [bold]watchlist add {name}[/]")
         return
 
-    from .dashboard import ICON                 # lazy: the dashboard pulls in the whole layout stack
+    from .dashboard import icon_of              # lazy: the dashboard pulls in the whole layout stack
     first, last = evs[0]["ts"] if evs else 0, evs[-1]["ts"] if evs else 0
     counts: dict[str, int] = {}
     for e in evs:
         counts[e["kind"]] = counts.get(e["kind"], 0) + 1
     breakdown = Text()
     for k, n in sorted(counts.items(), key=lambda kv: -kv[1]):
-        icon, style = ICON.get(k, ("·", "white"))
+        icon, style = icon_of(k, ("·", "white"))
         breakdown.append(f"{icon} {k} {n}   ", style=style)
 
     rows = [("Player", f"{name}" + (f"  [grey50]({uid})[/]" if uid else "")),
@@ -185,7 +187,7 @@ def cmd_history(ctx: Ctx, args):
             ("Breakdown", breakdown)]
     p = watcher.read_state().get("players", {}).get(str(uid)) if uid else None
     if p and p.get("seen"):
-        now = {0: "[grey50]offline[/]", 1: "[green]online[/]", 2: f"[{ACCENT}]in game[/] {p.get('loc') or ''}",
+        now = {0: "[grey50]offline[/]", 1: "[green]online[/]", 2: f"[{theme.ACCENT}]in game[/] {p.get('loc') or ''}",
                3: "[yellow]in Studio[/]"}.get(p.get("type"), "?")
         rows.append(("Right now", now + f"  [grey50]for {watcher.dur(time.time() - (p.get('since') or time.time()))}[/]"))
     ctx.console.print(panel(kv_table(rows), title=f"[bold]History · {name}[/]"))
@@ -202,7 +204,7 @@ def cmd_history(ctx: Ctx, args):
         d = when.strftime("%a %d %b %Y")
         if d != day and day is not None:
             t.add_section()
-        icon, style = ICON.get(e["kind"], ("·", "white"))
+        icon, style = icon_of(e["kind"], ("·", "white"))
         t.add_row(d if d != day else "", when.strftime("%H:%M:%S"), Text(icon, style=style),
                   Text(e["kind"], style=style), e["text"])
         day = d
@@ -442,9 +444,9 @@ def cmd_export(ctx: Ctx, args):
         fmt, args = args[0].lower(), args[1:]
     if not args:
         raise ApiError("usage: export [html|txt|md] <command> [args]   e.g. export md scout builderman")
-    name = args[0].lower().lstrip("/")
-    cmd = COMMANDS.get(name)
-    if not cmd or name in ("export", "clear", "help", "settings") or cmd.interactive:
+    hit = resolve(args[0].lstrip("/"))
+    name, cmd = hit if hit else (args[0].lower(), None)
+    if not cmd or name in ("export", "clear", "help", "settings", "evil") or active(cmd).interactive:
         raise ApiError(f"can't export '{name}' (interactive or not a report command)")
     why = disabled_reason(ctx.cfg, name)
     if why:
@@ -457,7 +459,7 @@ def cmd_export(ctx: Ctx, args):
                   width=width, legacy_windows=False)
     ctx.console = rec
     try:
-        cmd.fn(ctx, args[1:])
+        invoke(ctx, cmd, args[1:])
     finally:
         ctx.console = real
     ctx.stop_loader()
@@ -480,33 +482,35 @@ def cmd_export(ctx: Ctx, args):
 def complete_export(ctx: Ctx, done: list[str], idx: int):
     if idx == 0:
         return [("html", "styled page"), ("txt", "plain text"), ("md", "markdown")] + [
-            (n, c.desc[:40]) for n, c in COMMANDS.items() if not c.interactive and n not in ("export", "clear", "help", "settings")]
+            (n, c.desc[:40]) for n, c in COMMANDS.items() if not c.interactive and n not in ("export", "clear", "help", "settings", "evil")
+            and not hidden_now(n, c)]
     if idx == 1 and done and done[0] in ("html", "txt", "md"):
-        return [(n, c.desc[:40]) for n, c in COMMANDS.items() if not c.interactive and n not in ("export", "clear", "help", "settings")]
+        return [(n, c.desc[:40]) for n, c in COMMANDS.items() if not c.interactive and n not in ("export", "clear", "help", "settings", "evil")
+            and not hidden_now(n, c)]
     return None
 
 
 # ====================================================================== search
-def cmd_search(ctx: Ctx, args):
+def cmd_search(ctx: Ctx, a: ParsedArgs):
     kinds = {"user": "user", "users": "user", "player": "user", "game": "game", "games": "game",
              "group": "group", "groups": "group"}
-    if not args:
-        raise ApiError("usage: search <game|user|group> <keyword>")
+    args = a["query"].split()
     kind = kinds.get(args[0].lower())
     kw = " ".join(args[1:] if kind else args).strip()
     kind = kind or "user"                       # `search <keyword>` still means users
     if not kw:
         raise ApiError("usage: search <game|user|group> <keyword>")
+    n = ctx.limit(10)
 
     if kind == "user":
-        res = ctx.rbx.search_users(kw, 10)
+        res = ctx.rbx.search_users(kw, 10)[:n]
         t = table(title=f"Users matching '{kw}'")
         t.add_column("Username", style="bold"); t.add_column("Display"); t.add_column("ID", style="grey62")
         for u in res:
             t.add_row(u["name"] + (" ✓" if u.get("hasVerifiedBadge") else ""), u["displayName"], str(u["id"]))
         hint = "user <name> · scout <name> · avatar <name>"
     elif kind == "game":
-        res = ctx.rbx.search_games(kw)[:12]
+        res = ctx.rbx.search_games(kw)[:ctx.limit(12)]
         t = table(title=f"Games matching '{kw}'")
         t.add_column("Name", style="bold"); t.add_column("Place id", style="grey62")
         t.add_column("Playing", justify="right"); t.add_column("Rating", justify="right"); t.add_column("Creator")
@@ -516,7 +520,7 @@ def cmd_search(ctx: Ctx, args):
                       f"{100 * up / (up + down):.0f}%" if up + down else "—", str(g.get("creatorName", ""))[:20])
         hint = "game <place id> · bestserver <place id> · servers <place id>"
     else:
-        res = ctx.rbx.search_groups(kw, 10)
+        res = ctx.rbx.search_groups(kw, 10)[:n]
         t = table(title=f"Groups matching '{kw}'")
         t.add_column("Name", style="bold"); t.add_column("ID", style="grey62"); t.add_column("Members", justify="right")
         for g in res:
@@ -525,8 +529,11 @@ def cmd_search(ctx: Ctx, args):
     if not res:
         raise ApiError(f"no {kind}s found for '{kw}'")
     ctx.stop_loader()
-    ctx.console.print(t)
-    ctx.console.print(f"[grey50]next: {hint}[/]")
+
+    def render():
+        ctx.console.print(t)
+        ctx.console.print(f"[grey50]next: {hint}[/]")
+    ctx.emit({"kind": kind, "query": kw, "results": res}, render)
 
 
 def complete_search(ctx: Ctx, done: list[str], idx: int):
@@ -539,7 +546,7 @@ def complete_search(ctx: Ctx, done: list[str], idx: int):
 
 # ====================================================================== settings
 EVENTS = watcher.KINDS          # every event the watcher can raise (settings notify <event> on|off)
-PROTECTED = {"settings", "help", "clear", "cookie"}
+PROTECTED = {"settings", "help", "clear", "cookie", "evil"}
 
 
 def _onoff(v: str) -> bool:
@@ -554,7 +561,7 @@ def _show_settings(ctx: Ctx):
     cfg = ctx.cfg
     flag = lambda v: Text("on", style="green") if v else Text("off", style="grey50")
     t = table(title="Settings")
-    t.add_column("Setting", style=f"bold {ACCENT}"); t.add_column("Value"); t.add_column("Change with", style="grey62")
+    t.add_column("Setting", style=f"bold {theme.ACCENT}"); t.add_column("Value"); t.add_column("Change with", style="grey62")
     t.add_row("autofill", cfg.autofill, "settings autofill recent|friends|all")
     t.add_row("trading", flag(cfg.trading), "settings trading on|off   (commands, Rolimons data, notifications)")
     t.add_row("notifications", flag(cfg.notify.get("enabled")), "settings notify on|off")
@@ -563,7 +570,12 @@ def _show_settings(ctx: Ctx):
         ev.append(("✓ " if cfg.notify.get(k) else "✗ ") + k + "   ", style="green" if cfg.notify.get(k) else "grey50")
     t.add_row("  events", ev, "settings notify <event> on|off")
     t.add_row("poll interval", f"{cfg.poll}s", "settings poll <5-300>  (every watch check runs each poll)")
+    t.add_row("watch depth", cfg.watch_depth, "settings depth light|full   (light = presence only; use `snapshot` for the rest)")
     t.add_row("always active", flag(cfg.always_active), "settings always on|off  (watch in the background from login)")
+    t.add_row("quiet hours", cfg.quiet_hours or Text("off", style="grey50"),
+              "settings quiet HH:MM-HH:MM|off   (no desktop alerts; events still logged)")
+    t.add_row("alert sound", cfg.sound, "settings sound beep|off|<file.wav>   (multi-watch)")
+    t.add_row("evil mode", flag(cfg.evil), "settings evil on|off   (or just: evil on)")
     t.add_row("disabled commands", ", ".join(cfg.disabled) or "none", "settings disable|enable <command>")
     ctx.stop_loader()
     ctx.console.print(t)
@@ -614,10 +626,17 @@ def cmd_settings(ctx: Ctx, args):
             raise ApiError("usage: settings poll <5-300>  (seconds between dashboard checks)")
         cfg.poll = int(rest[0])
         n = len(watchlist.load())
-        msg = f"poll interval → {cfg.poll}s (every check, every poll)"
-        if n and cfg.poll * 1.0 < n * 1.5:
+        msg = f"poll interval → {cfg.poll}s ({'every check, every poll' if cfg.watch_depth == 'full' else 'presence only'})"
+        if cfg.watch_depth == "full" and n and cfg.poll * 1.0 < n * 1.5:
             msg += (f"\n  [yellow]![/] {n} players × ~10 checks every {cfg.poll}s is a lot of requests — "
                     "Roblox may rate-limit some checks (the dashboard shows when)")
+    elif key == "depth":
+        if not rest or rest[0].lower() not in ("light", "full"):
+            raise ApiError("usage: settings depth light|full")
+        cfg.watch_depth = rest[0].lower()
+        msg = ("watch depth → light: presence only. For profile, social, groups, avatar and the rest use "
+               "`snapshot <user|all>`" if cfg.watch_depth == "light" else
+               "watch depth → full: every deep check runs each poll (request-heavy; Roblox may rate-limit)")
     elif key == "always":
         if not rest:
             raise ApiError("usage: settings always on|off")
@@ -638,6 +657,38 @@ def cmd_settings(ctx: Ctx, args):
         else:
             watcher.stop_background()
             msg = "always active OFF — background watcher stopped and removed from startup"
+    elif key == "quiet":
+        if not rest:
+            raise ApiError("usage: settings quiet HH:MM-HH:MM   or   settings quiet off")
+        if rest[0].lower() in ("off", "none", "0"):
+            cfg.quiet_hours = ""
+            msg = "quiet hours OFF"
+        else:
+            try:
+                watchlist.parse_quiet(rest[0])
+            except ValueError as e:
+                raise ApiError(str(e))
+            cfg.quiet_hours = rest[0]
+            msg = f"quiet hours → {rest[0]} (desktop alerts muted then; events are still logged)"
+    elif key == "sound":
+        if not rest:
+            raise ApiError("usage: settings sound beep|off|<path to .wav>")
+        val = " ".join(rest)
+        if val.lower() in ("beep", "off"):
+            cfg.sound = val.lower()
+        else:
+            from pathlib import Path
+            p = Path(val.strip('"')).expanduser()
+            if p.suffix.lower() != ".wav" or not p.is_file():
+                raise ApiError(f"not a .wav file: {p}")
+            cfg.sound = str(p)
+        msg = f"alert sound → {cfg.sound}"
+    elif key == "evil":
+        if not rest:
+            raise ApiError("usage: settings evil on|off")
+        from .evil import set_evil                  # lazy: evil.py imports this module
+        set_evil(ctx, _onoff(rest[0]))
+        return
     elif key in ("disable", "enable"):
         if not rest:
             raise ApiError(f"usage: settings {key} <command>")
@@ -655,7 +706,8 @@ def cmd_settings(ctx: Ctx, args):
                 cfg.disabled.remove(name)
             msg = f"{name} enabled" + (" (but trading is off)" if COMMANDS[name].group == "trading" and not cfg.trading else "")
     else:
-        raise ApiError("settings: autofill | trading | notify | poll | always | disable | enable")
+        raise ApiError("settings: autofill | trading | notify | poll | depth | always | quiet | sound | evil | "
+                       "disable | enable")
     cfg.save()
     ctx.console.print(f"[green]✓[/] {msg}")
 
@@ -665,9 +717,18 @@ def complete_settings(ctx: Ctx, done: list[str], idx: int):
         return [("autofill", "username suggestions"), ("trading", "trading commands + data"),
                 ("notify", "desktop notifications"), ("poll", "watch interval"),
                 ("always", "watch in the background from login"),
+                ("depth", "light = presence only, full = every deep check"),
+                ("quiet", "mute desktop alerts between two times"), ("sound", "multi-watch alert sound"),
+                ("evil", "red/grey evil mode + upgraded commands"),
                 ("disable", "turn a command off"), ("enable", "turn a command back on")]
     key = done[0].lower() if done else ""
     if idx == 1:
+        if key == "quiet":
+            return [("23:00-07:00", "overnight"), ("off", "no quiet hours")]
+        if key == "sound":
+            return [("beep", "system beep"), ("off", "silent")]
+        if key == "evil":
+            return [("on", "evil mode"), ("off", "normal mode")]
         if key == "autofill":
             return list(AUTOFILL_MODES.items())
         if key == "trading":
@@ -676,6 +737,8 @@ def complete_settings(ctx: Ctx, done: list[str], idx: int):
             return [("on", "all desktop alerts"), ("off", "mute all desktop alerts")] + list(EVENTS.items())
         if key == "poll":
             return [(s, "seconds") for s in ("10", "15", "30", "60")]
+        if key == "depth":
+            return [("light", "presence only (default); deep reads via snapshot"), ("full", "every check, every poll")]
         if key == "always":
             return [("on", "background watcher, starts at login"), ("off", "only while the dashboard is open")]
         if key == "disable":
@@ -688,26 +751,33 @@ def complete_settings(ctx: Ctx, done: list[str], idx: int):
 
 
 # ====================================================================== register
-COMMANDS.update({
+for _name, _cmd in {
     "watchlist":   Command(cmd_watchlist, "watchlist [add|remove|open|stop|log|test]",
-                           "Track players; `open` launches the live dashboard + desktop alerts", "none",
-                           completer=complete_watchlist),
+                           "Track players; `open` launches the live dashboard + desktop alerts",
+                           completer=complete_watchlist, aliases=("wl",), category="Watch",
+                           loading="Reading watchlist…"),
     "history":     Command(cmd_history, "history <user> [event ...] [n]",
-                           "Everything the watcher logged for a player, by day", "none",
-                           completer=complete_history),
+                           "Everything the watcher logged for a player, by day",
+                           completer=complete_history, category="Watch", loading="Reading history…"),
     "bestserver":  Command(cmd_bestserver, "bestserver <place|name> [any|busy|quiet]",
-                           "Rank public servers by ping/FPS/fill", "none"),
+                           "Rank public servers by ping/FPS/fill", aliases=("bs",), category="Games",
+                           loading="Scanning servers…"),
     "join":        Command(cmd_join, "join [#|place|name] [serverId]",
-                           "Launch Roblox into a server (asks first)", "none", interactive=True),
+                           "Launch Roblox into a server (asks first)", interactive=True, category="Games"),
     "connections": Command(cmd_connections, "connections <a> <b>",
-                           "Shared groups, mutual friends/follows, direct links", "user"),
+                           "Shared groups, mutual friends/follows, direct links", "user", category="People",
+                           loading="Mapping connections…"),
     "export":      Command(cmd_export, "export [html|txt|md] <command ...>",
-                           "Save any report to a file", "none", completer=complete_export),
-    "search":      Command(cmd_search, "search <game|user|group> <keyword>",
-                           "Search games, players or groups", "none", completer=complete_search),
-    "settings":    Command(cmd_settings, "settings [autofill|trading|notify|poll|always|disable|enable]",
-                           "View/change settings, notifications, disabled commands", "none",
-                           completer=complete_settings),
-})
+                           "Save any report to a file", completer=complete_export, loading="Building export…"),
+    "search":      Command(cmd_search, "", "Search games, players or groups", completer=complete_search,
+                           args=[Arg("query", variadic=True, help="[game|user|group] then the keyword")],
+                           aliases=("s",), category="People", loading="Searching…",
+                           examples=("search user builder", "search game tower defense --limit 5")),
+    "settings":    Command(cmd_settings, "settings [autofill|trading|notify|poll|depth|always|quiet|sound|evil|"
+                                         "disable|enable]",
+                           "View/change settings, notifications, disabled commands",
+                           completer=complete_settings, aliases=("set",)),
+}.items():
+    register(_name, _cmd)
 for _n in ("rolimons", "item", "deals", "inventory", "asset"):
     COMMANDS[_n].group = "trading"

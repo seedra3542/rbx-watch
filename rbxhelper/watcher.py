@@ -1,6 +1,8 @@
 """Rbx Watch engine: polls every watched player on one interval and records what changed.
 
-Every check runs on every poll (settings poll <s>):
+Depth (settings depth light|full). `light` (default) polls presence only: one batched request per
+poll. Deep reads are manual: `snapshot <user|all>` stores what is publicly visible and diffs it.
+`full` restores every check below on every poll (settings poll <s>); it is request-heavy:
   presence  online / offline / joined, switched or left a game / opened Studio
   profile   username, display name, bio, banned / restored, verified badge
   badges    newly earned badges
@@ -240,20 +242,34 @@ class Watcher:
     def _get(self, url: str, auth: bool = False, params: dict | None = None):
         return self.http.request("GET", url, auth=auth, params=params, wait_on_429=False)   # never cached
 
+    def _record_trace(self, st: dict, p: dict | None) -> None:
+        """One sample per poll per player into traces/<uid>.jsonl (evil traces feature)."""
+        if not p or not getattr(self.cfg, "evil", False):
+            return
+        from . import tracelog
+        tracelog.append(st["id"], tracelog.row(
+            time.time(), p.get("userPresenceType"),
+            p.get("lastLocation") or "", p.get("gameId") or "", p.get("rootPlaceId")))
+
     def emit(self, st: dict, kind: str, text: str) -> None:
         ev = {"ts": time.time(), "uid": st["id"], "user": st["name"], "kind": kind, "text": text}
         with self.lock:
             st["last"] = (ev["ts"], text)
         watchlist.log_event(ev)
         n = self.cfg.notify
-        if n.get("enabled") and n.get(kind) and (kind != "limited" or self.cfg.trading):
+        lt = time.localtime(ev["ts"])
+        quiet = watchlist.in_quiet_hours(lt.tm_hour * 60 + lt.tm_min, getattr(self.cfg, "quiet_hours", ""))
+        if n.get("enabled") and n.get(kind) and (kind != "limited" or self.cfg.trading) and not quiet:
             self.notifier(st["display"] if st["display"] != st["name"] else st["name"], text)
 
     # ------------------------------------------------------------ one poll
     def step(self) -> None:
         self.cfg = self.cfg_factory()
         self.http.cfg = self.cfg                            # cookie / settings changes apply live
-        wl = watchlist.load()
+        wl = [u for u in watchlist.load() if not u.get("paused")]    # paused players aren't polled
+        if getattr(self.cfg, "evil", False):
+            from . import hardening
+            self.cfg.poll = hardening.clamp_poll(self.cfg.poll)      # keep the evil floor honored
         ids = [u["id"] for u in wl]
         with self.lock:
             for k in [k for k in self.players if k not in ids]:
@@ -268,26 +284,27 @@ class Watcher:
         self.limited, self._hit_limit = 0, False
         errs = []
         if wl:
-            if self.cfg.cookie:
-                try:
-                    pres = self.rbx.presence(ids)
-                    self._accrue()
-                    for uid in ids:
-                        self._presence(self.players[uid], pres.get(uid))
-                    self._together(pres)
-                except AuthRequired:
-                    errs.append("cookie rejected or expired — run `cookie` in the main terminal")
-                except RateLimited:
-                    self.limited += 1
-                except ApiError as e:
-                    errs.append(f"presence: {e}")
-            else:
-                errs.append("no cookie — online/game status and badges need `cookie` in the main terminal")
-            # priority 2: badges for everyone
-            with ThreadPoolExecutor(max_workers=min(6, len(wl))) as pool:
-                list(pool.map(lambda st: self._run(st, self._badges), [self.players[i] for i in ids]))
-            # priority 3: everything else, only with what's left
-            self._poll_low(ids)
+            try:
+                pres = self.rbx.presence(ids)
+                self._accrue()
+                for uid in ids:
+                    self._presence(self.players[uid], pres.get(uid))
+                    self._record_trace(self.players[uid], pres.get(uid))
+                self._together(pres)
+            except AuthRequired:
+                errs.append("presence answered HTTP 401 (unexpected for this endpoint) — try `debug presence <user>`")
+            except RateLimited:
+                self.limited += 1
+            except ApiError as e:
+                errs.append(f"presence: {e}")
+            if self.cfg.watch_depth == "full":
+                # priority 2: badges for everyone
+                with ThreadPoolExecutor(max_workers=min(6, len(wl))) as pool:
+                    list(pool.map(lambda st: self._run(st, self._badges), [self.players[i] for i in ids]))
+                # priority 3: everything else, only with what's left
+                self._poll_low(ids)
+            else:                                          # light: presence only; deep reads are `snapshot`
+                self.low_done = self.low_total = 0
         self.err = "; ".join(errs)
         self.polls += 1
         watchlist.trim_events()
@@ -592,7 +609,7 @@ class Watcher:
                     "today": st["today"], "fav_top": st["fav_top"],
                     "created": list(st["created"]) if st["created"] else None}
         return {"ts": time.time(), "pid": os.getpid(), "mode": self.mode, "polls": self.polls,
-                "next_at": self.next_at, "poll": max(5, self.cfg.poll), "err": self.err,
+                "next_at": self.next_at, "poll": max(5, self.cfg.poll), "depth": self.cfg.watch_depth, "err": self.err,
                 "limited": self.limited, "started": self.started, "players": players,
                 "low": {"done": self.low_done, "total": self.low_total, "throttled": self.low_budget is not None}}
 

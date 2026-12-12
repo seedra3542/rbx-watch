@@ -22,18 +22,28 @@ from rich.text import Text
 from . import pixel, watcher, watchlist
 from .api import Http
 from .config import Config
-from .theme import ACCENT, GRID, panel
+from . import theme
+from .theme import panel
 from .ui import VERSION
 from .watcher import dur
 
-STATUS = {0: ("Offline", "grey50", "○"), 1: ("Online", "green", "●"),
-          2: ("In game", f"bold {ACCENT}", "▸"), 3: ("In Studio", "yellow", "◆")}
-ICON = {"game": ("▸", ACCENT), "online": ("●", "green"), "offline": ("○", "grey50"), "leave": ("◂", "grey62"),
-        "badge": ("★", "yellow"), "limited": ("◆", "magenta"), "name": ("✎", "cyan"), "avatar": ("◈", "cyan"),
-        "bio": ("✎", "grey70"), "groups": ("▤", "bright_blue"), "social": ("⇄", "green"), "status": ("!", "red"),
-        "favorites": ("☆", "yellow"), "creations": ("+", "bright_green"), "together": ("◎", ACCENT), "studio": ("◆", "yellow")}
+def status_of(kind: int) -> tuple[str, str, str]:
+    """(label, style, icon) for a presence type, read from the live theme."""
+    table_ = {0: ("Offline", "grey50", "○"), 1: ("Online", theme.OK, "●"),
+              2: ("In game", f"bold {theme.ACCENT}", "▸"), 3: ("In Studio", theme.WARN, "◆")}
+    return table_.get(kind, table_[0])
+
+
+def icon_of(kind: str, default: tuple[str, str] = ("•", "white")) -> tuple[str, str]:
+    """(icon, style) for a watcher event kind, read from the live theme."""
+    return {"game": ("▸", theme.ACCENT), "online": ("●", theme.OK), "offline": ("○", "grey50"),
+            "leave": ("◂", "grey62"), "badge": ("★", "yellow"), "limited": ("◆", "magenta"),
+            "name": ("✎", "cyan"), "avatar": ("◈", "cyan"), "bio": ("✎", "grey70"),
+            "groups": ("▤", theme.GROUPS), "social": ("⇄", theme.OK), "status": ("!", theme.BAD),
+            "favorites": ("☆", "yellow"), "creations": ("+", "bright_green"), "together": ("◎", theme.ACCENT),
+            "studio": ("◆", theme.WARN)}.get(kind, default)
 STATUS_ORDER = {2: 0, 3: 1, 1: 2, 0: 3}
-SORTS = ("status", "activity", "name", "added")
+SORTS = ("status", "activity", "name", "added", "traces")
 HEADER_H, FEED_H, FOOTER_H, LIST_W = 5, 10, 2, 40
 
 
@@ -47,6 +57,7 @@ class Viewer:
         self.sort = 0
         self.feed_all = True
         self.online_only = False
+        self.trace_mode = False
         self.quit = False
         self.opened = time.time()
         self.seen_at: dict[int, float] = {}     # last time you looked at each player (for "new" markers)
@@ -70,6 +81,8 @@ class Viewer:
             self.feed_all = not self.feed_all
         elif k in ("o", "O"):
             self.online_only = not self.online_only
+        elif k in ("t", "T"):
+            self.trace_mode = not self.trace_mode     # traces pane: habit digests per player
 
     def _move(self, d: int) -> None:
         if not self.order:
@@ -86,6 +99,7 @@ class Viewer:
                                                "type": 0, "loc": "", "since": time.time(), "last": None})
             p["added"] = n
             rows.append(p)
+        self.players_cache = {p["id"]: p for p in rows}   # traces pane reads this
         if self.online_only:
             rows = [p for p in rows if p.get("type", 0) != 0]
         mode = SORTS[self.sort]
@@ -95,6 +109,10 @@ class Viewer:
             rows.sort(key=lambda p: -(p["last"][0] if p.get("last") else 0))
         elif mode == "name":
             rows.sort(key=lambda p: p["name"].lower())
+        elif mode == "traces":
+            from . import tracelog
+            cache = {p["id"]: tracelog.active_score(tracelog.load(p["id"])) for p in rows}
+            rows.sort(key=lambda p: -cache.get(p["id"], 0.0))
         self.order = [p["id"] for p in rows]
         if self.sel not in self.order:
             self.sel = self.order[0] if self.order else None
@@ -105,7 +123,7 @@ class Viewer:
     # ------------------------------------------------------------ render
     def render(self, cfg: Config, state: dict, events: list[dict], height: int) -> Layout:
         now = time.time()
-        wl = watchlist.load()
+        wl = [u for u in watchlist.load() if not u.get("paused")]   # paused players aren't polled
         rows = self.players(wl, state)
         by_id = {p["id"]: p for p in rows}
         sel = by_id.get(self.sel)
@@ -132,10 +150,12 @@ class Viewer:
             else "starting…"
         info = Text("\n").join([
             Text.assemble(("Rbx Watch ", "bold"), (f"v{VERSION}", "grey50")),
-            Text.assemble((f"watching {len(wl)}", "grey70"), ("  ·  ", "grey42"), (f"{ingame} in game", ACCENT),
+            Text.assemble((f"watching {len(wl)}", "grey70"), ("  ·  ", "grey42"), (f"{ingame} in game", theme.ACCENT),
                           ("  ·  ", "grey42"), (f"{online} online", "green")),
-            Text(f"notifications {'on' if cfg.notify.get('enabled') else 'off'} · every check runs each poll "
-                 f"({max(5, cfg.poll)}s)" + ("" if cfg.trading else " · trading off"), style="grey62"),
+            Text(f"notifications {'on' if cfg.notify.get('enabled') else 'off'} · "
+                 + (f"every check runs each poll ({max(5, cfg.poll)}s)" if cfg.watch_depth == "full"
+                    else f"presence only, every {max(5, cfg.poll)}s (deep reads: snapshot)")
+                 + ("" if cfg.trading else " · trading off"), style="grey62"),
             Text(f"engine: {engine}", style="grey50"),
         ])
         g = Table.grid(padding=(0, 2))
@@ -145,11 +165,12 @@ class Viewer:
 
     def _list(self, rows, events, h, now):
         title = f"[bold]Players[/] [grey50]({len(rows)}) · sort: {SORTS[self.sort]}" + \
-                (" · online only" if self.online_only else "") + "[/]"
+                (" · online only" if self.online_only else "") + \
+                (" · TRACES" if self.trace_mode else "") + "[/]"
         if not rows:
             msg = "No one online right now." if self.online_only else \
                 "Your watchlist is empty.\n\nIn the main terminal:\n  watchlist add <user>"
-            return panel(Text(msg, style="grey62"), title=title, padding=(0, 1), border_style=GRID)
+            return panel(Text(msg, style="grey62"), title=title, padding=(0, 1), border_style=theme.GRID)
         i = self.order.index(self.sel) if self.sel in self.order else 0
         start = max(0, min(i - h // 2, len(rows) - h))
         unread = {}
@@ -160,15 +181,15 @@ class Viewer:
         lines = []
         inner = LIST_W - 4
         for p in rows[start:start + h]:
-            label, style, icon = STATUS.get(p.get("type", 0), STATUS[0])
+            label, style, icon = status_of(p.get("type", 0))
             if not p.get("seen"):
                 short, sstyle = "checking…", "grey42"
             elif p["type"] == 2:
-                short, sstyle = p.get("loc") or "in game", ACCENT
+                short, sstyle = p.get("loc") or "in game", theme.ACCENT
             elif p["type"] == 3:
-                short, sstyle = "studio", "yellow"
+                short, sstyle = "studio", theme.WARN
             elif p["type"] == 1:
-                short, sstyle = "online", "green"
+                short, sstyle = "online", theme.OK
             else:
                 short, sstyle = "offline", "grey42"
             new = unread.get(p["id"], 0)
@@ -178,8 +199,8 @@ class Viewer:
                                  (clip(short, inner - name_w - 3 - len(tag)), sstyle), (tag, "bold yellow"))
             if p["id"] == self.sel:
                 line.pad_right(inner - line.cell_len)
-                line.stylize(f"on #1c2c66")
-                line = Text.assemble(("▌", f"bold {ACCENT}"), line)
+                line.stylize(f"on {theme.ACCENT_SOFT}")
+                line = Text.assemble(("▌", f"bold {theme.ACCENT}"), line)
             else:
                 line = Text.assemble(" ", line)
             lines.append(line)
@@ -188,14 +209,14 @@ class Viewer:
             more.append(Text(f"  ↑ {start} more", style="grey42"))
         if start + h < len(rows):
             more.append(Text(f"  ↓ {len(rows) - start - h} more", style="grey42"))
-        return panel(Group(*lines, *more), title=title, padding=(0, 0), border_style=GRID)
+        return panel(Group(*lines, *more), title=title, padding=(0, 0), border_style=theme.GRID)
 
     def _detail(self, p, cfg, events, h, now):
         if not p:
             return panel(Text("Pick a player with ↑ ↓", style="grey50"), title="[bold]Details[/]", padding=(0, 2))
-        label, style, icon = STATUS.get(p.get("type", 0), STATUS[0])
+        label, style, icon = status_of(p.get("type", 0))
         kv = Table.grid(padding=(0, 2))
-        kv.add_column(style=f"bold {ACCENT}", justify="right", no_wrap=True)
+        kv.add_column(style=f"bold {theme.ACCENT}", justify="right", no_wrap=True)
         kv.add_column(overflow="fold")
 
         def row(k, v):
@@ -215,11 +236,13 @@ class Viewer:
             if p.get("type") == 2 and p.get("place"):
                 row("Game", Text(f"roblox.com/games/{p['place']}", style="grey62"))
             if p.get("with"):
-                row("With", Text(", ".join(p["with"]) + "  (same server)", style=ACCENT))
+                row("With", Text(", ".join(p["with"]) + "  (same server)", style=theme.ACCENT))
             td = p.get("today") or {}
             if td.get("online") or td.get("game"):
                 row("Today", f"{dur(td.get('online', 0))} online · {dur(td.get('game', 0))} in game"
                              + (f" · {dur(td['studio'])} in Studio" if td.get("studio") else ""))
+            if p.get("friends") is None and cfg.watch_depth != "full":
+                row("Profile", Text(f"not polled in light mode — run: snapshot {p['name']}", style="grey50"))
             row("Social", f"{num(p.get('friends'))} friends · {num(p.get('followers'))} followers · "
                           f"{num(p.get('following'))} following")
             row("Groups", num(p.get("groups")))
@@ -239,7 +262,7 @@ class Viewer:
                     row("Limiteds", f"{p['limiteds']:,} · RAP {num(p.get('rap'))}")
             flags = []
             if p.get("verified"):
-                flags.append(("✓ verified  ", "bright_blue"))
+                flags.append(("✓ verified  ", theme.VERIFIED))
             if p.get("banned"):
                 flags.append(("✗ banned", "bold red"))
             if flags:
@@ -250,7 +273,7 @@ class Viewer:
         side = [Text("Recent games", style="bold")]
         hist = list(reversed(p.get("history") or []))
         if p.get("type") == 2 and p.get("game_start"):
-            side.append(Text.assemble(("now   ", "grey50"), ("▸ ", ACCENT), (clip(p.get("loc") or "a game", 26), "white"),
+            side.append(Text.assemble(("now   ", "grey50"), ("▸ ", theme.ACCENT), (clip(p.get("loc") or "a game", 26), "white"),
                                       (f"  {dur(now - p['game_start'])}", "grey50")))
         for g in hist[: max(1, room // 2 - 1)]:
             side.append(Text.assemble((time.strftime("%H:%M ", time.localtime(g["start"])), "grey50"),
@@ -262,7 +285,7 @@ class Viewer:
         side.append(Text("Recent activity", style="bold"))
         mine = [e for e in reversed(events) if e.get("uid") == p["id"]]
         for ev in mine[: max(1, room - len(side))]:
-            i, c = ICON.get(ev["kind"], ("•", "white"))
+            i, c = icon_of(ev["kind"])
             side.append(Text.assemble((time.strftime("%H:%M ", time.localtime(ev["ts"])), "grey50"),
                                       (f"{i} ", c), (ev["text"], "grey85"), no_wrap=True, overflow="ellipsis"))
         if not mine:
@@ -275,10 +298,12 @@ class Viewer:
         return panel(cols, title=title, padding=(0, 2))
 
     def _feed(self, sel, events, h):
+        if self.trace_mode:
+            return self._traces(sel, h)
         show = events if self.feed_all or not sel else [e for e in events if e.get("uid") == sel["id"]]
         lines = []
         for ev in list(reversed(show))[:h]:
-            i, c = ICON.get(ev["kind"], ("•", "white"))
+            i, c = icon_of(ev["kind"])
             lines.append(Text.assemble((time.strftime("%H:%M:%S  ", time.localtime(ev["ts"])), "grey50"),
                                        (f"{i} ", c), (clip(ev["user"], 18), "bold"), (f"  {ev['text']}", "white"),
                                        no_wrap=True, overflow="ellipsis"))
@@ -287,12 +312,48 @@ class Viewer:
         who = "everyone" if self.feed_all or not sel else sel["name"]
         return panel(Group(*lines), title=f"[bold]Activity[/] [grey50]· {who}[/]", padding=(0, 2))
 
+    def _traces(self, sel, h):
+        """Right pane in traces mode (t): habit digest per player from traces/<uid>.jsonl."""
+        from . import tracelog
+        lines: list[Text] = []
+        names = [sel] if sel else self.cache_players()
+        ranked = []
+        for pl in names:
+            rows = tracelog.load(pl["id"])
+            if rows:
+                ranked.append((tracelog.active_score(rows), pl, tracelog.summarize(rows)))
+        ranked.sort(reverse=True, key=lambda x: x[0])
+        for score, pl, s in ranked[: max(1, h // 4)]:
+            top = ", ".join(n for n, _ in s.get("top_places", [])) or "—"
+            lines.append(Text.assemble(
+                (f"{score:>6}  ", "bold yellow"),
+                (clip(pl["name"], 16), "bold"),
+                (f"  {s.get('online_pct', 0):>3}% on", "grey70"),
+                (f"  pk {str(s.get('peak_hour_utc')).rjust(2)}h", "grey50"),
+                (f"  {clip(top, 18)}", theme.ACCENT),
+                no_wrap=True, overflow="ellipsis"))
+        if not lines:
+            lines.append(Text("no traces yet — the watcher records samples while evil mode is on "
+                              "(players you're watching accumulate history here automatically)",
+                              style="grey50"))
+        lines.append(Text())
+        lines.append(Text("sorted by activity score · t toggles back to the live feed", "grey42"))
+        return panel(Group(*lines), title="[bold]Traces[/] [grey50]· habit digests[/]", padding=(0, 2))
+
+    def cache_players(self) -> list[dict]:
+        """Players list without recomputing the whole frame (traces pane calls this)."""
+        out = []
+        for uid, st in getattr(self, "players_cache", {}).items():
+            out.append({"id": uid, "name": st.get("name", str(uid))})
+        return out
+
     def _footer(self, state, now):
-        keys = Text.assemble((" ↑↓", f"bold {ACCENT}"), (" select  ", "grey50"), ("s", f"bold {ACCENT}"),
-                             (f" sort:{SORTS[self.sort]}  ", "grey50"), ("f", f"bold {ACCENT}"),
+        keys = Text.assemble((" ↑↓", f"bold {theme.ACCENT}"), (" select  ", "grey50"), ("s", f"bold {theme.ACCENT}"),
+                             (f" sort:{SORTS[self.sort]}  ", "grey50"), ("f", f"bold {theme.ACCENT}"),
                              (f" feed:{'all' if self.feed_all else 'selected'}  ", "grey50"),
-                             ("o", f"bold {ACCENT}"), (f" online only:{'on' if self.online_only else 'off'}  ", "grey50"),
-                             ("q", f"bold {ACCENT}"), (" quit", "grey50"))
+                             ("o", f"bold {theme.ACCENT}"), (f" online only:{'on' if self.online_only else 'off'}  ", "grey50"),
+                             ("t", f"bold {theme.ACCENT}"), (f" traces:{'habits' if self.trace_mode else 'feed'}  ", "grey50"),
+                             ("q", f"bold {theme.ACCENT}"), (" quit", "grey50"))
         if state:
             nxt = max(0, int(state.get("next_at", now) - now))
             info = Text(f" ⏵⏵ poll #{state.get('polls', 0)} · next in {nxt}s", style="grey50")

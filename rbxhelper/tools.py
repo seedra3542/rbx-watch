@@ -14,9 +14,13 @@ from rich.text import Text
 
 from . import pixel
 from .api import ApiError
-from .commands import (COMMANDS, Command, Ctx, date_of, disabled_reason, fmt_n, kv_table, need,
-                       presence_or_warn, status_text, user_link)
-from .theme import ACCENT, panel, table
+from .cmdkit import GLOBAL_FLAGS, Arg, ParsedArgs, suggest
+from .commands import (ALIASES, CATEGORY_ORDER, COMMANDS, Command, Ctx, active, date_of, disabled_reason, fmt_n,
+                       hidden_now,
+                       kv_table, need, presence_or_warn, register, resolve, status_text, user_link)
+from .privacy import shown
+from . import theme
+from .theme import panel, table
 
 
 # ------------------------------------------------------------------ follows
@@ -27,7 +31,7 @@ def cmd_follows(ctx: Ctx, args):
     ctx.step(f"Reading who {u['name']} {'is followed by' if kind == 'followers' else 'follows'}…")
     data = ctx.rbx.follow_list(u["id"], kind, 100)
     pres = {}
-    if ctx.cfg.cookie and data:
+    if data:
         try:
             pres = ctx.rbx.presence([x["id"] for x in data])
         except ApiError:
@@ -49,9 +53,60 @@ def cmd_follows(ctx: Ctx, args):
 
 
 # ------------------------------------------------------------------ debug
+PRESENCE_FIELDS = ("userPresenceType", "lastLocation", "placeId", "rootPlaceId", "universeId", "gameId", "lastOnline")
+
+
+def _debug_presence(ctx: Ctx, who: str):
+    """The raw presence entry exactly as Roblox sends it: anonymous first, then with your cookie if one is set.
+    Each field is shown as absent / null / empty / its value, since those mean different things."""
+    import json as _json
+    u = user_link(ctx, who)
+    url = "https://presence.roblox.com/v1/presence/users"
+    runs = [("anonymous", False)] + ([("with your cookie", True)] if ctx.cfg.cookie else [])
+    t = table(title=f"Raw presence for {u['name']} ({u['id']})")
+    t.add_column("Field")
+    for label, _ in runs:
+        t.add_column(label)
+    results = []
+    for label, auth in runs:
+        code, body = ctx.rbx.h.raw_post(url, {"userIds": [u["id"]]}, auth=auth)
+        entry, note = None, ""
+        try:
+            entries = _json.loads(body).get("userPresences") or []
+            entry = next((e for e in entries if e.get("userId") == u["id"]), None)
+            note = "" if entry else "no entry for this user"
+        except (ValueError, AttributeError):
+            note = " ".join(body.split())[:60]
+        results.append((code, entry, note))
+
+    def cell(entry, k):
+        if entry is None:
+            return Text("—", style="grey42")
+        if k not in entry:
+            return Text("absent", style="yellow")
+        v = entry[k]
+        return Text("null" if v is None else "empty string" if v == "" else str(v), style="grey62" if v in (None, "") else "white")
+    t.add_row("HTTP status", *[Text(str(c), style="green" if c == 200 else "red") for c, _, _ in results])
+    for k in PRESENCE_FIELDS:
+        t.add_row(k, *[cell(e, k) for _, e, _ in results])
+    extra = sorted({k for _, e, _ in results if e for k in e} - set(PRESENCE_FIELDS) - {"userId"})
+    if extra:
+        t.add_row("other keys", *[Text(", ".join(sorted(set(e) - set(PRESENCE_FIELDS) - {"userId"})) if e else "—")
+                                  for _, e, _ in results])
+    ctx.stop_loader()
+    ctx.console.print(t)
+    for (label, _), (_, _, note) in zip(runs, results):
+        if note:
+            ctx.console.print(f"[grey50]{label}: {note}[/]")
+    ctx.console.print("[grey50]absent = key not sent · null / empty string = sent with no value. "
+                      "Paste this table to confirm how joins-restricted players appear.[/]")
+
+
 def cmd_debug(ctx: Ctx, args):
-    """Show the raw HTTP status Roblox gives for each friend-related endpoint (never prints your cookie)."""
-    u = user_link(ctx, need(args, "debug <username|id>"))
+    """Raw HTTP status for each friend-related endpoint; `debug presence <user>` shows the raw presence entry."""
+    if len(args) > 1 and args[0].lower() == "presence":
+        return _debug_presence(ctx, " ".join(args[1:]))
+    u = user_link(ctx, need(args, "debug <username|id>   or   debug presence <username|id>"))
     uid = u["id"]
     me = None
     try:
@@ -130,7 +185,7 @@ def reveal(ctx: Ctx, avatar_rows: list[Text], right, title: str) -> None:
         g.add_column(); g.add_column()
         left = Text("\n").join(avatar_rows[:k] + [blank] * (len(avatar_rows) - k))
         g.add_row(left, right)
-        return panel(g, title=f"[bold]{title}[/]", border_style=ACCENT, box=box.ROUNDED, padding=(1, 2))
+        return panel(g, title=f"[bold]{title}[/]", border_style=theme.ACCENT, box=box.ROUNDED, padding=(1, 2))
 
     if getattr(ctx.console, "record", False):       # exporting: no animation, just the final frame
         ctx.console.print(frame(len(avatar_rows)))
@@ -170,7 +225,7 @@ def cmd_user(ctx: Ctx, args):
         made=lambda: ctx.rbx.user_games(uid),
         worn=lambda: ctx.rbx.avatar(uid),
         rolimons=lambda: ctx.rol.player(uid),
-        pres=lambda: ctx.rbx.presence([uid]).get(uid) if ctx.cfg.cookie else None,
+        pres=lambda: ctx.rbx.presence([uid]).get(uid),
         face=lambda: avatar_rows_for(ctx, uid, "avatar-headshot", "150x150", 30, 30),
     )
     info = r["info"]
@@ -184,10 +239,19 @@ def cmd_user(ctx: Ctx, args):
         name += "  [BANNED]"
 
     rows = [("User", name), ("ID", info["id"]), ("Created", f"{date_of(info.get('created'))} · {age}"),
-            ("Social", f"{fmt_n(r['friends'] or 0)} friends · {fmt_n(r['followers'] or 0)} followers · "
-                       f"{fmt_n(r['following'] or 0)} following")]
+            ("Social", f"{shown(r['friends'])} friends · {shown(r['followers'])} followers · "
+                       f"{shown(r['following'])} following")]
     if r["groups"] is not None:
-        rows.append(("Groups", f"{len(r['groups'])}"))
+        top = max(r["groups"], key=lambda g: (g.get("role") or {}).get("rank", 0), default=None)
+        rows.append(("Groups", f"{len(r['groups'])}" + (
+            f" · highest rank: {top['role']['name']} in {top['group']['name']}" if top else "")))
+    hidden_bits = [label for key, label in (("friends", "friends count"), ("followers", "followers count"),
+                                            ("following", "following count"), ("groups", "groups"),
+                                            ("made", "public games"), ("worn", "avatar"))
+                   if r[key] is None]
+    if hidden_bits:
+        rows.append(("Not returned", Text(", ".join(hidden_bits) + " (private, or the request failed)",
+                                          style="grey50")))
     if r["made"]:
         rows.append(("Made games", f"{len(r['made'])}+  (top: {r['made'][0]['name'][:30]})"))
     if r["pres"]:
@@ -217,7 +281,7 @@ def cmd_user(ctx: Ctx, args):
     if face:
         reveal(ctx, face, kv_table(rows), info["name"])
     else:
-        ctx.console.print(panel(kv_table(rows), title=f"[bold]{info['name']}[/]", border_style=ACCENT,
+        ctx.console.print(panel(kv_table(rows), title=f"[bold]{info['name']}[/]", border_style=theme.ACCENT,
                                 box=box.ROUNDED, padding=(1, 2)))
 
 
@@ -254,7 +318,7 @@ def cmd_avatar(ctx: Ctx, args):
     if r["body"]:
         reveal(ctx, r["body"], right, f"{u['name']}'s avatar")
     else:
-        ctx.console.print(panel(right, title=f"{u['name']}'s avatar", border_style=ACCENT))
+        ctx.console.print(panel(right, title=f"{u['name']}'s avatar", border_style=theme.ACCENT))
 
 
 # ------------------------------------------------------------------ games
@@ -294,12 +358,13 @@ def cmd_compare(ctx: Ctx, args):
 
     def metrics(r):
         info, rol = r["info"] or {}, r["rol"] or {}
-        m = {"Account age (days)": age_of(info.get("created"))[1], "Friends": r["friends"] or 0,
-             "Followers": r["followers"] or 0, "Groups": r["groups"] or 0, "Games made": r["made"] or 0}
+        m = {"Account age (days)": age_of(info["created"])[1] if info.get("created") else None,
+             "Friends": r["friends"], "Followers": r["followers"], "Groups": r["groups"],
+             "Games made": r["made"]}
         if ctx.cfg.trading:
-            m.update({"RAP": rol.get("rap") or 0, "Value": rol.get("value") or 0,
-                      "Rolimons rank (lower=better)": rol.get("rank") or 0})
-        return m
+            m.update({"RAP": rol.get("rap"), "Value": rol.get("value"),
+                      "Rolimons rank (lower=better)": rol.get("rank")})
+        return m           # None = Roblox didn't return it; shown as n/a and never compared
     ma, mb = metrics(ra), metrics(rb)
     t = table(title="Head to head")
     t.add_column("", style="grey62")
@@ -307,101 +372,106 @@ def cmd_compare(ctx: Ctx, args):
     for k in ma:
         va, vb = ma[k], mb[k]
         better_low = "rank" in k
-        wa = (va < vb if better_low else va > vb) and va != vb and (va or not better_low)
-        wb = (vb < va if better_low else vb > va) and va != vb and (vb or not better_low)
-        t.add_row(k, Text(fmt_n(va), style=f"bold {ACCENT}" if wa else ""),
-                  Text(fmt_n(vb), style=f"bold {ACCENT}" if wb else ""))
+        both = va is not None and vb is not None and va != vb
+        wa = both and (va < vb if better_low else va > vb) and (va or not better_low)
+        wb = both and (vb < va if better_low else vb > va) and (vb or not better_low)
+        t.add_row(k, Text(shown(va), style=f"bold {theme.ACCENT}" if wa else ""),
+                  Text(shown(vb), style=f"bold {theme.ACCENT}" if wb else ""))
     ctx.stop_loader()
     ctx.console.print(t)
 
 
 # ------------------------------------------------------------------ scout
-def cmd_scout(ctx: Ctx, args):
-    """Scouting report built from public signals (heuristics, not proof)."""
-    u = user_link(ctx, need(args, "scout <username|id>"))
+def collect_scout(ctx: Ctx, uid: int) -> dict:
+    """Every public lookup the scout report uses, in parallel. A failed or refused one is None."""
+    return par(info=lambda: ctx.rbx.user(uid), friends=lambda: ctx.rbx.count(uid, "friends"),
+               followers=lambda: ctx.rbx.count(uid, "followers"), following=lambda: ctx.rbx.count(uid, "followings"),
+               groups=lambda: ctx.rbx.user_groups(uid), rol=lambda: ctx.rol.player(uid),
+               inv=lambda: ctx.rbx.collectibles(uid) if ctx.cfg.trading else None,
+               badges=lambda: ctx.rbx.roblox_badges(uid), history=lambda: ctx.rbx.username_history(uid),
+               games=lambda: ctx.rbx.user_games(uid), favs=lambda: ctx.rbx.favorite_games(uid),
+               pres=lambda: ctx.rbx.presence([uid]).get(uid))
+
+
+def scout_data(ctx: Ctx, u: dict, r: dict) -> dict:
+    """JSON-friendly summary of a scout collection (what --json prints)."""
+    info, rol = r["info"] or {}, r["rol"] or {}
+    age, days = age_of(info.get("created"))
+    out = {
+        "id": u["id"], "name": info.get("name") or u["name"], "displayName": info.get("displayName"),
+        "created": info.get("created"), "ageDays": days if info.get("created") else None,
+        "verified": info.get("hasVerifiedBadge"), "banned": info.get("isBanned"),
+        "bio": info.get("description"), "pastNames": r["history"],
+        "counts": {"friends": r["friends"], "followers": r["followers"], "following": r["following"]},
+        "groups": None if r["groups"] is None else [
+            {"id": g["group"]["id"], "name": g["group"]["name"], "role": g["role"]["name"],
+             "rank": g["role"]["rank"], "members": g["group"].get("memberCount")} for g in r["groups"]],
+        "games": None if r["games"] is None else [
+            {"name": g.get("name"), "visits": g.get("placeVisits")} for g in r["games"]],
+        "favorites": None if r["favs"] is None else [g.get("name") for g in r["favs"]],
+        "officialBadges": None if r["badges"] is None else [b.get("name") for b in r["badges"]],
+        "presence": r["pres"],
+        "notReturned": [k for k in ("info", "friends", "followers", "following", "groups", "games", "favs", "rol")
+                        if r[k] is None],
+    }
+    if ctx.cfg.trading:
+        out["rolimons"] = {k: rol.get(k) for k in ("rap", "value", "rank", "premium", "privacy_enabled")} if rol else None
+        out["limiteds"] = None if r["inv"] is None else len(r["inv"])
+    return out
+
+
+def render_scout(ctx: Ctx, u: dict, r: dict, level: str = "normal") -> None:
+    """level: brief (profile, reach, facts) · normal (the classic report) · full (adds detail tables)."""
     uid = u["id"]
-    ctx.step(f"Scouting {u['name']}…")
-    r = par(info=lambda: ctx.rbx.user(uid), friends=lambda: ctx.rbx.count(uid, "friends"),
-            followers=lambda: ctx.rbx.count(uid, "followers"), following=lambda: ctx.rbx.count(uid, "followings"),
-            groups=lambda: ctx.rbx.user_groups(uid), rol=lambda: ctx.rol.player(uid),
-            inv=lambda: ctx.rbx.collectibles(uid) if ctx.cfg.trading else None,
-            badges=lambda: ctx.rbx.roblox_badges(uid), history=lambda: ctx.rbx.username_history(uid),
-            games=lambda: ctx.rbx.user_games(uid), favs=lambda: ctx.rbx.favorite_games(uid),
-            pres=lambda: ctx.rbx.presence([uid]).get(uid) if ctx.cfg.cookie else None)
     info, rol = r["info"] or {}, r["rol"] or {}
     age, days = age_of(info.get("created"))
     groups = r["groups"] or []
     games = r["games"] or []
     history = r["history"] or []
-    flags: list[tuple[str, str]] = []   # (level, text)  level: good | warn | bad
-
-    # ---- account
-    if info.get("isBanned") or rol.get("terminated"):
-        flags.append(("bad", "Account is banned/terminated"))
-    if days < 30:
-        flags.append(("bad", f"Brand-new account ({days} days)"))
-    elif days < 180:
-        flags.append(("warn", f"Young account ({age})"))
-    elif days > 365 * 3:
-        flags.append(("good", f"Established account ({age})"))
-    if info.get("hasVerifiedBadge"):
-        flags.append(("good", "Verified badge"))
-    if rol.get("premium"):
-        flags.append(("good", "Has Roblox Premium"))
-    disp = (info.get("displayName") or "").lower()
-    if not info.get("hasVerifiedBadge") and any(w in disp for w in ("roblox", "admin", "moderator", "official", "staff")):
-        flags.append(("warn", f"Display name looks official ('{info.get('displayName')}') but isn't verified"))
-    if len(history) >= 4:
-        flags.append(("warn", f"{len(history)} previous usernames"))
     bio = (info.get("description") or "").strip()
-    scammy = [w for w in ("free robux", "giveaway", "cheap robux", "robux for", "discord.gg", ".gg/", "paypal",
-                          "cashapp", "cash app", "venmo", "dm for", "trade first") if w in bio.lower()]
-    if scammy:
-        flags.append(("warn", f"Bio mentions: {', '.join(scammy[:3])}"))
-
-    # ---- social reach
-    if r["friends"] == 0:
-        flags.append(("warn", "No friends"))
-    elif (r["friends"] or 0) >= 30:
-        flags.append(("good", f"{r['friends']} friends"))
     owned = [g for g in groups if (g.get("role") or {}).get("rank") == 255]
-    if owned:
-        flags.append(("good", f"Owns {len(owned)} group{'s' if len(owned) != 1 else ''}"))
     visits = sum(g.get("placeVisits") or 0 for g in games)
-    if visits >= 1000:
-        flags.append(("good", f"Made games with {fmt_n(visits)} visits"))
+    facts: list[str] = []                    # only what Roblox returned: no scoring, no guesses
+    if info.get("isBanned") or rol.get("terminated"):
+        facts.append("Account is banned/terminated (as returned)")
+    if info.get("hasVerifiedBadge"):
+        facts.append("Has the verified badge")
+    if rol.get("premium"):
+        facts.append("Roblox Premium (per Rolimons)")
+    if owned:
+        facts.append(f"Owns {len(owned)} group{'s' if len(owned) != 1 else ''}")
     if r["badges"]:
-        flags.append(("good", "Official Roblox badge(s): " + ", ".join(b["name"] for b in r["badges"][:3])))
-
-    # ---- trading
-    if ctx.cfg.trading:
-        if r["inv"] is None:
-            flags.append(("warn", "Inventory is private — can't verify what they own"))
-        elif r["inv"]:
-            flags.append(("good", f"{len(r['inv'])} limiteds visible"))
-        if rol.get("privacy_enabled"):
-            flags.append(("warn", "Rolimons privacy mode on"))
-
-    score = sum({"good": 1, "warn": -1, "bad": -3}[lv] for lv, _ in flags)
-    verdict, vstyle = (("Looks solid", "green") if score >= 2 else
-                       ("Mixed signals — verify before trading", "yellow") if score >= -1 else
-                       ("Caution advised", "red"))
+        facts.append("Official Roblox badge(s): " + ", ".join(b["name"] for b in r["badges"][:3]))
+    if ctx.cfg.trading and r["inv"]:
+        facts.append(f"{len(r['inv'])} limiteds visible")
+    if ctx.cfg.trading and rol.get("privacy_enabled"):
+        facts.append("Rolimons privacy mode is on")
+    not_returned = [label for key, label in (("friends", "friend count"), ("followers", "follower count"),
+                                             ("following", "following count"), ("groups", "groups"),
+                                             ("games", "public games"), ("favs", "favorites"),
+                                             ("rol", "Rolimons data")) if r[key] is None]
+    if ctx.cfg.trading and r["inv"] is None:
+        not_returned.append("inventory")
 
     # ---- report sections
     name = Text(f"{info.get('displayName')} (@{info.get('name')})")
     if info.get("hasVerifiedBadge"):
-        name.append(" ✓", style="bright_blue")
+        name.append(" ✓", style=theme.VERIFIED)
     profile = [("Player", name), ("ID", str(uid)),
                ("Created", f"{date_of(info.get('created'))} · {age}"),
                ("Premium", Text("yes", style="green") if rol.get("premium") else
                 Text("no" if rol else "unknown", style="grey50"))]
     if history:
-        profile.append(("Past names", ", ".join(history[:4]) + (f" +{len(history) - 4} more" if len(history) > 4 else "")))
+        if level == "full":
+            profile.append(("Past names", ", ".join(history)))
+        else:
+            profile.append(("Past names", ", ".join(history[:4]) + (f" +{len(history) - 4} more" if len(history) > 4 else "")))
     if bio:
-        profile.append(("Bio", Text(bio.replace("\n", " ")[:160] + ("…" if len(bio) > 160 else ""), style="grey70")))
+        cap = 600 if level == "full" else 160
+        profile.append(("Bio", Text(bio.replace("\n", " ")[:cap] + ("…" if len(bio) > cap else ""), style="grey70")))
 
-    reach = [("Social", f"{fmt_n(r['friends'] or 0)} friends · {fmt_n(r['followers'] or 0)} followers · "
-                        f"{fmt_n(r['following'] or 0)} following")]
+    reach = [("Social", f"{shown(r['friends'])} friends · {shown(r['followers'])} followers · "
+                        f"{shown(r['following'])} following")]
     if groups:
         big = max(groups, key=lambda g: (g.get("group") or {}).get("memberCount") or 0)
         high = sorted((g for g in groups if (g.get("role") or {}).get("rank", 0) >= 200),
@@ -414,7 +484,7 @@ def cmd_scout(ctx: Ctx, args):
         reach.append(("Groups", gline))
         reach.append(("Biggest group", f"{big['group']['name']} ({fmt_n(big['group'].get('memberCount') or 0)} members)"))
     else:
-        reach.append(("Groups", "none"))
+        reach.append(("Groups", "n/a" if r["groups"] is None else "none"))
     if games:
         top = max(games, key=lambda g: g.get("placeVisits") or 0)
         reach.append(("Creations", f"{len(games)} public game{'s' if len(games) != 1 else ''} · "
@@ -426,7 +496,7 @@ def cmd_scout(ctx: Ctx, args):
     if rol.get("last_online"):
         activity.append(("Last online", time.strftime("%Y-%m-%d %H:%M", time.localtime(rol["last_online"]))
                          + (f" · {rol['last_location']}" if rol.get("last_location") else "")))
-    if r["favs"]:
+    if r["favs"] and level != "full":
         activity.append(("Favorites", ", ".join(g["name"] for g in r["favs"][:4])))
 
     trading = []
@@ -435,32 +505,78 @@ def cmd_scout(ctx: Ctx, args):
                                     f"Rank #{fmt_n(rol.get('rank'))}"))
         if rol.get("rolibadges"):
             trading.append(("Roli badges", ", ".join(k.replace("_", " ") for k in list(rol["rolibadges"])[:5])))
-    if r["inv"] and ctx.cfg.trading:
+    if r["inv"] and ctx.cfg.trading and level == "normal":
         items = ctx.rol.items()
         top = sorted(r["inv"], key=lambda c: -((items.get(c["assetId"]) or {}).get("value") or
                                                c.get("recentAveragePrice") or 0))[:3]
         trading.append(("Top items", ", ".join(c["name"] for c in top)))
 
     def section(title: str, rows):
-        return [Text(title, style=f"bold {ACCENT}"), kv_table(rows), Text()]
+        return [Text(title, style=f"bold {theme.ACCENT}"), kv_table(rows), Text()]
 
     parts = section("Profile", profile) + section("Reach", reach)
-    if activity:
+    if activity and level != "brief":
         parts += section("Activity", activity)
-    if trading:
+    if trading and level != "brief":
         parts += section("Trading", trading)
-    icons = {"good": ("✓", "green"), "warn": ("!", "yellow"), "bad": ("✗", "red")}
-    order = {"bad": 0, "warn": 1, "good": 2}
-    flag_text = Text("\n").join(Text.assemble((f" {icons[lv][0]} ", icons[lv][1]), (txt, "white"))
-                                for lv, txt in sorted(flags, key=lambda f: order[f[0]])) if flags \
-        else Text("No notable signals")
-    parts += [Text("Signals", style=f"bold {ACCENT}"), flag_text, Text(),
-              Text.assemble(("Verdict: ", "bold"), (verdict, f"bold {vstyle}"), (f"   (score {score:+d})", "grey62")),
-              Text("✓ +1   ! -1   ✗ -3   ·   2 or more: solid   -1 to 1: mixed   below -1: caution", style="grey50"),
-              Text("Heuristics from public data — not proof of anything.", style="grey50")]
+    parts += [Text("Returned facts", style=f"bold {theme.ACCENT}"),
+              Text("\n").join(Text(f" • {x}") for x in facts) if facts else Text("nothing notable was returned", style="grey50")]
+    if not_returned:
+        parts += [Text(), Text("Not returned", style=f"bold {theme.ACCENT}"),
+                  Text(", ".join(not_returned) + " (private, or the request failed)", style="grey50")]
+    parts += [Text(),
+              Text("No score or verdict: this lists only fields Roblox returned for your account.", style="grey50")]
     ctx.stop_loader()
-    ctx.console.print(panel(Group(*parts), title=f"[bold]Scout report — {u['name']}[/]", border_style=ACCENT,
+    tag = "" if level == "normal" else f" · {level}"
+    ctx.console.print(panel(Group(*parts), title=f"[bold]Scout report — {u['name']}{tag}[/]", border_style=theme.ACCENT,
                             box=box.ROUNDED, padding=(1, 2)))
+    if level == "full":
+        _scout_full_tables(ctx, r)
+
+
+def _scout_full_tables(ctx: Ctx, r: dict) -> None:
+    lim = ctx.limit(15)
+    groups = sorted(r["groups"] or [], key=lambda g: -(g.get("role") or {}).get("rank", 0))
+    if groups:
+        t = table(title=f"Groups ({len(groups)})", min_width=44)
+        t.add_column("Group"); t.add_column("Role"); t.add_column("Rank", justify="right")
+        t.add_column("Members", justify="right")
+        for g in groups[:lim]:
+            t.add_row(g["group"]["name"][:40], g["role"]["name"], str(g["role"]["rank"]),
+                      fmt_n(g["group"].get("memberCount") or 0))
+        ctx.console.print(t)
+    games = sorted(r["games"] or [], key=lambda g: -(g.get("placeVisits") or 0))
+    if games:
+        t = table(title=f"Creations ({len(games)})", min_width=44)
+        t.add_column("Game"); t.add_column("Visits", justify="right")
+        for g in games[:lim]:
+            t.add_row(str(g.get("name"))[:44], fmt_n(g.get("placeVisits") or 0))
+        ctx.console.print(t)
+    if r["favs"]:
+        t = table(title=f"Favorite games ({len(r['favs'])} returned)", min_width=44)
+        t.add_column("Game")
+        for g in r["favs"][:lim]:
+            t.add_row(str(g.get("name")))
+        ctx.console.print(t)
+    if ctx.cfg.trading and r["inv"]:
+        items = ctx.rol.items()
+
+        def val(c):
+            return (items.get(c["assetId"]) or {}).get("value") or c.get("recentAveragePrice") or 0
+        inv = sorted(r["inv"], key=lambda c: -val(c))
+        t = table(title=f"Top limiteds ({len(inv)} visible)", min_width=44)
+        t.add_column("Item"); t.add_column("RAP", justify="right"); t.add_column("Value", justify="right")
+        for c in inv[:min(lim, 10)]:
+            t.add_row(c["name"][:40], fmt_n(c.get("recentAveragePrice") or 0), fmt_n(val(c)))
+        ctx.console.print(t)
+
+
+def cmd_scout(ctx: Ctx, args):
+    """Profile report: what Roblox returned for your account, and what it did not. No scoring."""
+    u = user_link(ctx, need(args, "scout <username|id>"))
+    ctx.step(f"Scouting {u['name']}…")
+    render_scout(ctx, u, collect_scout(ctx, u["id"]), "normal")
+
 
 
 # ------------------------------------------------------------------ asset
@@ -490,7 +606,7 @@ def cmd_asset(ctx: Ctx, args):
         rows.append(("Remaining", fmt_n(a["Remaining"])))
     rows.append(("Link", f"https://www.roblox.com/catalog/{a.get('AssetId')}"))
     ctx.stop_loader()
-    ctx.console.print(panel(kv_table(rows), title=f"[bold]{a.get('Name')}[/]", border_style=ACCENT,
+    ctx.console.print(panel(kv_table(rows), title=f"[bold]{a.get('Name')}[/]", border_style=theme.ACCENT,
                             box=box.ROUNDED, padding=(1, 2)))
 
 
@@ -510,7 +626,7 @@ def cmd_staff(ctx: Ctx, args):
     roles.sort(key=lambda r: -r["rank"])
     roles = [r for r in roles if r.get("memberCount", 0) <= 400][:6]
     if g.get("owner"):
-        owner = Text.assemble(("Owner  ", "bold"), (g["owner"]["username"], ACCENT),
+        owner = Text.assemble(("Owner  ", "bold"), (g["owner"]["username"], theme.ACCENT),
                               (f"  ({g['owner']['userId']})", "grey50"))
     else:
         owner = Text("Owner  none (group is unowned)", style="yellow")
@@ -537,8 +653,6 @@ def _safe(fn):
 # ------------------------------------------------------------------ watch
 def cmd_watch(ctx: Ctx, args):
     """Live presence monitor. Ctrl+C to stop."""
-    if not ctx.cfg.cookie:
-        raise ApiError("watch needs a cookie for presence — run: cookie")
     if not args:
         raise ApiError("usage: watch <username|id> [seconds]")
     u = user_link(ctx, args[0])
@@ -550,14 +664,14 @@ def cmd_watch(ctx: Ctx, args):
         now = time.time()
         pulse = "●" if int(now * 2) % 2 == 0 else "○"
         p = state["p"]
-        head = Text.assemble((f"{pulse} ", f"bold {ACCENT}"), (u["name"], "bold"), ("  ", ""),
+        head = Text.assemble((f"{pulse} ", f"bold {theme.ACCENT}"), (u["name"], "bold"), ("  ", ""),
                              status_text(p) if p else Text("checking…", style="grey50"))
         sub = Text(f"in this state for {int(now - state['since'])}s · check #{state['checks']} · "
                    f"next in {max(0, int(state['next'] - now))}s · Ctrl+C to stop", style="grey50")
         if state["err"]:
             sub.append(f"\n{state['err']}", style="red")
         return panel(Group(head, sub, Text(), *log[-8:]) if log else Group(head, sub),
-                     title="[bold]watch[/]", border_style=ACCENT, box=box.ROUNDED)
+                     title="[bold]watch[/]", border_style=theme.ACCENT, box=box.ROUNDED)
 
     ctx.stop_loader()
     with Live(view(), console=ctx.console, refresh_per_second=8, transient=False) as live:
@@ -587,45 +701,107 @@ def cmd_watch(ctx: Ctx, args):
 
 
 # ------------------------------------------------------------------ help
-CATEGORIES = {
-    "People":  ["user", "avatar", "friends", "server", "mutual", "activity", "games", "badges",
-                "search", "scout", "compare", "connections", "follows", "watchlist", "watch"],
-    "Groups":  ["groups", "group", "staff"],
-    "Trading": ["rolimons", "item", "deals", "inventory", "asset"],
-    "Games":   ["game", "servers", "bestserver", "join"],
-    "App":     ["settings", "export", "cookie", "debug", "clear", "help"],
-}
+def _help_one(ctx: Ctx, word: str) -> None:
+    hit = resolve(word)
+    if not hit:
+        close = suggest(word, list(COMMANDS) + list(ALIASES))
+        raise ApiError(f"no command '{word}'" + (f" — did you mean: {', '.join(close)}?" if close else ""))
+    name, base = hit
+    c = active(base)
+    rows = [("Usage", Text(c.usage, style=f"bold {theme.ACCENT}")), ("What", c.desc)]
+    if base.aliases:
+        rows.append(("Aliases", ", ".join(base.aliases)))
+    if c is not base:
+        rows.append(("Variant", Text("evil-mode upgrade (normal mode runs the classic version)", style="grey62")))
+    elif base.evil is not None:
+        rows.append(("Variant", Text("an upgraded version runs in evil mode — see `evil on`", style="grey62")))
+    off = disabled_reason(ctx.cfg, name)
+    if off:
+        rows.append(("Status", Text(f"unavailable: {off}", style="yellow")))
+    ctx.console.print(panel(kv_table(rows), title=f"[bold]help · {name}[/]", padding=(0, 2)))
+    if c.spec and c.args:
+        t = table(title="Arguments")
+        t.add_column("Name", style="bold"); t.add_column("Kind", style="grey62"); t.add_column("Required")
+        t.add_column("About")
+        for a in c.args:
+            t.add_row(a.name + ("..." if a.variadic else ""), "|".join(a.choices) if a.choices else a.kind,
+                      "yes" if a.required else "no", a.help)
+        ctx.console.print(t)
+    if c.spec:
+        t = table(title="Flags")
+        t.add_column("Flag", style="bold"); t.add_column("About")
+        for f in c.flags:
+            label = f"--{f.name}" + (f" / -{f.short}" if f.short else "")
+            if f.type is not bool:
+                label += f" {f.metavar or ('|'.join(f.choices) if f.choices else f.name.upper())}"
+            t.add_row(label, f.help)
+        for f in GLOBAL_FLAGS:
+            t.add_row(Text(f"--{f.name}" + ("" if f.type is bool else f" {f.metavar}"), style="grey62"),
+                      Text(f"{f.help} (any spec'd command)", style="grey62"))
+        ctx.console.print(t)
+    else:
+        ctx.console.print("[grey50]Classic command: positional arguments only; --json / --limit don't apply to it.[/]")
+    if c.examples:
+        ctx.console.print(Text("Examples", style=f"bold {theme.ACCENT}"))
+        for ex in c.examples:
+            ctx.console.print(Text(f"  {ex}", style="white"))
 
 
-def cmd_help(ctx: Ctx, args):
+def cmd_help(ctx: Ctx, a: ParsedArgs):
     ctx.stop_loader()
-    for cat, names in CATEGORIES.items():
+    if a.get("command"):
+        return _help_one(ctx, a["command"])
+    by_cat: dict[str, list[str]] = {}
+    for n, c in COMMANDS.items():
+        if hidden_now(n, c):
+            continue                                    # not part of the current mode's command set
+        by_cat.setdefault(c.category, []).append(n)
+    cats = [x for x in CATEGORY_ORDER if x in by_cat] + sorted(set(by_cat) - set(CATEGORY_ORDER))
+    for cat in cats:
         t = table(title=cat, show_header=False, padding=(0, 1))
         t.add_column(no_wrap=True); t.add_column()
-        for n in names:
-            c = COMMANDS.get(n)
-            if not c:
-                continue
+        for n in by_cat[cat]:
+            c = active(COMMANDS[n])
             off = disabled_reason(ctx.cfg, n)
             if off:
                 t.add_row(Text(c.usage, style="grey42 strike"), Text(f"({off})", style="grey42"))
             else:
-                t.add_row(Text(c.usage, style=f"bold {ACCENT}"), Text(c.desc, style="grey62"))
+                desc = Text(c.desc, style="grey62")
+                if c is not COMMANDS[n]:
+                    desc.append("  †", style=theme.ACCENT)
+                t.add_row(Text(c.usage, style=f"bold {theme.ACCENT}"), desc)
         ctx.console.print(t)
-    ctx.console.print("[grey50]Tab completes · ↑/↓ history · `/` prefix optional · `exit` or Ctrl+D quits[/]")
+    ctx.console.print("[grey50]help <command> for flags + examples · Tab completes · ↑/↓ history · "
+                      "`/` prefix optional · `exit` or Ctrl+D quits[/]")
+
+
+def complete_help(ctx: Ctx, done: list[str], idx: int):
+    if idx == 0:
+        return [(n, c.desc[:40]) for n, c in COMMANDS.items() if not hidden_now(n, c)]
+    return None
 
 
 # ------------------------------------------------------------------ register
-COMMANDS.update({
-    "user":    Command(cmd_user, "user <name|id>", "Full profile with avatar, badges, worn items, Rolimons", "user"),
-    "avatar":  Command(cmd_avatar, "avatar <name|id>", "Full-body avatar + worn items with RAP/value", "user"),
-    "games":   Command(cmd_games, "games <name|id>", "Games they made + their favorites", "user"),
-    "compare": Command(cmd_compare, "compare <a> <b>", "Two players head to head", "user"),
-    "scout":   Command(cmd_scout, "scout <name|id>", "Trade-safety scouting report with flags", "user"),
-    "asset":   Command(cmd_asset, "asset <id|name>", "Any catalog item: price, sales, creator", "none"),
-    "staff":   Command(cmd_staff, "staff <group id|name>", "Owner + who holds the top ranks", "none"),
-    "watch":   Command(cmd_watch, "watch <name|id> [secs]", "Live status monitor, beeps on change", "user", True),
-    "follows": Command(cmd_follows, "follows <name|id> [followers]", "Who they follow / who follows them (public)", "user"),
+for _name, _cmd in {
+    "user":    Command(cmd_user, "user <name|id>", "Full profile with avatar, badges, worn items, Rolimons", "user",
+                       aliases=("u",), category="People", loading="Pulling profile…"),
+    "avatar":  Command(cmd_avatar, "avatar <name|id>", "Full-body avatar + worn items with RAP/value", "user",
+                       category="People", loading="Rendering avatar…"),
+    "games":   Command(cmd_games, "games <name|id>", "Games they made + their favorites", "user", category="People"),
+    "compare": Command(cmd_compare, "compare <a> <b>", "Two players head to head", "user", category="People",
+                       loading="Comparing players…"),
+    "scout":   Command(cmd_scout, "scout <name|id>", "Profile facts: what is public, what isn't (no scoring)", "user",
+                       category="People", loading="Scouting…"),
+    "asset":   Command(cmd_asset, "asset <id|name>", "Any catalog item: price, sales, creator", category="Trading"),
+    "staff":   Command(cmd_staff, "staff <group id|name>", "Owner + who holds the top ranks", category="Groups",
+                       loading="Reading leadership…"),
+    "watch":   Command(cmd_watch, "watch <name|id> [secs]", "Live status monitor, beeps on change", "user", True,
+                       category="Watch"),
+    "follows": Command(cmd_follows, "follows <name|id> [followers]", "Who they follow / who follows them (public)",
+                       "user", category="People", loading="Reading follow list…"),
     "debug":   Command(cmd_debug, "debug <name|id>", "Raw Roblox responses for friend endpoints (diagnostics)", "user"),
-    "help":    Command(cmd_help, "help", "Show all commands", "none"),
-})
+    "help":    Command(cmd_help, "", "Show all commands, or one in detail",
+                       args=[Arg("command", required=False, help="command to explain")],
+                       aliases=("?", "h"), completer=complete_help, examples=("help", "help scout")),
+}.items():
+    register(_name, _cmd)

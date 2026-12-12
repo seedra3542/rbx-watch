@@ -9,7 +9,7 @@ import io
 from rich.style import Style
 from rich.text import Text
 
-from .theme import ACCENT
+from . import theme
 
 Pixel = tuple[int, int, int] | None
 
@@ -62,9 +62,35 @@ _CAT = [
 ]
 
 
+# Evil twin: red horns, angled brows (dark), glowing red eyes, fangs under the mouth.
+_CAT_EVIL = [
+    ".H............H.",
+    ".HH..........HH.",
+    "..HBBBBBBBBBBH..",
+    "..BBBBBBBBBBBB..",
+    "..BKBBBBBBBBKB..",
+    "..BBKRBBBBRKBB..",
+    "WWBBRRBBBBRRBBWW",
+    ".WBBBBBPPBBBBBW.",
+    "..BBBBBKKBBBBB..",
+    "..BBBBFKKFBBBB..",
+]
+CAT_LETTERS = {"B", "W", "K", "P", "H", "R", "F", "."}
+
+
+def cat_grid() -> list[str]:
+    return _CAT_EVIL if theme.is_evil() else _CAT
+
+
 def cat_logo_rows() -> list[Text]:
-    pal = {"B": _hex(ACCENT), "W": (235, 235, 242), "K": (12, 16, 38), "P": (255, 143, 177), ".": None}
-    return render_rows([[pal[ch] for ch in row] for row in _CAT])
+    if theme.is_evil():
+        pal = {"B": _hex(theme.CAT_BODY), "W": _hex(theme.CAT_EYE_WHITE), "K": _hex(theme.CAT_PUPIL),
+               "P": _hex(theme.CAT_NOSE), "H": _hex(theme.CAT_HORN), "R": _hex(theme.CAT_EYE),
+               "F": _hex(theme.CAT_FANG), ".": None}
+    else:
+        pal = {"B": _hex(theme.CAT_BODY), "W": _hex(theme.CAT_EYE_WHITE), "K": _hex(theme.CAT_PUPIL),
+               "P": _hex(theme.CAT_NOSE), ".": None}
+    return render_rows([[pal[ch] for ch in row] for row in cat_grid()])
 
 
 CAT_WIDTH = len(_CAT[0])
